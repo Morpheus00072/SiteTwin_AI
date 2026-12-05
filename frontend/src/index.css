@@ -1,0 +1,175 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: #0a0e16;
+    color: #e2e8f0;
+  }
+}
+
+/* Clean custom scrollbars for command center columns */
+.sc-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.sc-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sc-scroll::-webkit-scrollbar-thumb {
+  background: #25324a;
+  border-radius: 999px;
+}
+.sc-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3b4f73;
+}
+
+/* Industrial panel without heavy backdrop-filter blur (keeps 60 FPS on Intel Iris) */
+.cmd-panel {
+  background: rgba(13, 19, 31, 0.94);
+  border: 1px solid rgba(51, 65, 85, 0.65);
+}
+
+.cmd-card {
+  background: rgba(20, 29, 46, 0.92);
+  border: 1px solid rgba(51, 65, 85, 0.55);
+}
+
+/* 3D CSS2D floating thought bubbles */
+.worker-label-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  transform: translateY(-6px);
+  font-family: Inter, system-ui, sans-serif;
+}
+
+.worker-thought {
+  max-width: 175px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(10, 15, 26, 0.92);
+  border: 1px solid rgba(100, 116, 139, 0.55);
+  color: #e2e8f0;
+  font-size: 10px;
+  line-height: 1.25;
+  text-align: center;
+  margin-bottom: 3px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.worker-thought.alert {
+  border-color: rgba(239, 68, 68, 0.9);
+  background: rgba(45, 10, 16, 0.94);
+  color: #fecaca;
+}
+
+.worker-thought.foreman {
+  border-color: rgba(16, 185, 129, 0.75);
+  background: rgba(8, 32, 26, 0.93);
+  color: #a7f3d0;
+}
+
+.worker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #f8fafc;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.worker-pill.no-helmet {
+  border-color: #ef4444;
+  background: rgba(127, 29, 29, 0.92);
+  color: #fef2f2;
+}
+
+.zone-tag {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(10, 14, 22, 0.72);
+  border: 1px solid rgba(100, 116, 139, 0.35);
+  color: rgba(203, 213, 225, 0.85);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  pointer-events: none;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* Range slider styling for Replay & CV scrubber */
+input[type='range'].sc-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: #1e293b;
+  outline: none;
+}
+input[type='range'].sc-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #10b981;
+  border: 2px solid #ecfdf5;
+  cursor: pointer;
+}
+
+/* CCTV scanlines (zero blur cost) */
+.cctv-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.03) 0px,
+    rgba(255, 255, 255, 0.03) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+/* Print-ready Executive Shift Report */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #printable-report,
+  #printable-report * {
+    visibility: visible !important;
+    color: #0f172a !important;
+    background: #ffffff !important;
+    border-color: #cbd5e1 !important;
+  }
+  #printable-report {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 24px !important;
+    box-shadow: none !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
