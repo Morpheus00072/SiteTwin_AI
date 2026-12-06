@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -66,6 +68,27 @@ llm_wake_event = asyncio.Event()
 llm_generation: int = 0
 llm_inflight_task: asyncio.Task | None = None
 bg_tasks: list[asyncio.Task] = []
+
+EVIDENCE_DIR = DEMO_DATA_DIR / "evidence"
+EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _save_evidence_jpeg(alert_id: str, image_base64: str | None) -> str | None:
+    """Persist alert snapshot JPEG to backend/data/evidence/ and return its URL."""
+    if not image_base64:
+        return None
+    try:
+        payload = image_base64.split(",", 1)[1] if "," in image_base64 else image_base64
+        raw = base64.b64decode(payload, validate=False)
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            return None
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", alert_id)[:64] or uuid.uuid4().hex[:8]
+        dest = EVIDENCE_DIR / f"{safe_id}.jpg"
+        dest.write_bytes(raw)
+        return f"/evidence/{dest.name}"
+    except Exception as exc:
+        logger.debug("Evidence JPEG save skipped for %s: %s", alert_id, exc)
+        return None
 
 
 async def handle_telegram_resolve(alert_id: str, actor: str) -> bool:
@@ -160,14 +183,14 @@ async def broadcast_now() -> None:
 
 
 async def sim_loop() -> None:
-    """10 Hz physics engine + 2.5 Hz WebSocket broadcast (plus instant push on events)."""
+    """10 Hz physics engine + 5 Hz WebSocket broadcast (smooth walking, still ~99% less than RTSP)."""
     dt = 0.1
     subtick = 0
     try:
         while True:
             sim.step(dt)
             subtick += 1
-            if subtick % 4 == 0:
+            if subtick % 2 == 0:
                 await broadcast_now()
             await asyncio.sleep(dt)
     except asyncio.CancelledError:
@@ -428,21 +451,22 @@ async def dispatch_alert_foreman(alert_id: str) -> Dict[str, Any]:
 
 @app.post("/api/alerts/{alert_id}/screenshot")
 async def upload_alert_screenshot(alert_id: str, req: AlertScreenshotRequest) -> Dict[str, Any]:
-    """Receive synchronous camera JPEG capture and forward to Telegram honoring SiteTwin & rules."""
+    """Receive synchronous camera JPEG capture, save evidence to disk, and forward to Telegram."""
     target = next((a for a in sim.alerts if a.id == alert_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Alert not found")
+    evidence_url = _save_evidence_jpeg(alert_id, req.image_base64)
     if target.telegram_sent:
-        return {"ok": True, "telegram_sent": True, "dedup": True}
+        return {"ok": True, "telegram_sent": True, "dedup": True, "evidence_url": evidence_url}
     if not sim.should_notify_telegram(target):
-        return {"ok": True, "telegram_sent": False, "filtered": True}
+        return {"ok": True, "telegram_sent": False, "filtered": True, "evidence_url": evidence_url}
 
     sent = await tg_bot.send_alert(target, image_base64=req.image_base64, force=False)
     if sent:
         target.telegram_sent = True
         await db.mark_alert_telegram_sent(alert_id)
         await broadcast_now()
-    return {"ok": True, "telegram_sent": sent}
+    return {"ok": True, "telegram_sent": sent, "evidence_url": evidence_url}
 
 
 @app.post("/api/alerts/{alert_id}/send-telegram")
@@ -451,19 +475,45 @@ async def manual_send_alert_telegram(alert_id: str, req: AlertScreenshotRequest 
     if target is None:
         raise HTTPException(status_code=404, detail="Alert not found")
     img = req.image_base64 if req else None
+    evidence_url = _save_evidence_jpeg(alert_id, img)
     sent = await tg_bot.send_alert(target, image_base64=img, force=True)
     if sent:
         target.telegram_sent = True
         await db.mark_alert_telegram_sent(alert_id)
         await broadcast_now()
-    return {"ok": True, "telegram_sent": sent, "telegram_connected": tg_bot.connected}
+    return {"ok": True, "telegram_sent": sent, "telegram_connected": tg_bot.connected, "evidence_url": evidence_url}
+
+
+@app.get("/api/evidence")
+async def list_evidence_snapshots(limit: int = 50) -> Dict[str, Any]:
+    """List saved alert JPEG evidence frames stored in backend/data/evidence/."""
+    cap = max(1, min(limit, 200))
+    files = sorted(
+        (p for p in EVIDENCE_DIR.glob("*.jpg") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:cap]
+    items = []
+    for p in files:
+        st = p.stat()
+        items.append(
+            {
+                "alert_id": p.stem,
+                "filename": p.name,
+                "url": f"/evidence/{p.name}",
+                "size_kb": round(st.st_size / 1024, 1),
+                "created_at": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+    return {"ok": True, "count": len(items), "items": items}
 
 
 @app.post("/api/cv/trigger-alert")
 async def cv_trigger_alert(req: CvTriggerAlertRequest) -> Dict[str, Any]:
     """Push real video/canvas frame from CV Video mode straight to the boss's Telegram."""
+    evidence_url = _save_evidence_jpeg(req.id, req.image_base64)
     if not sim.sitetwin_enabled or not sim.tg_rules.cv_events:
-        return {"ok": True, "telegram_sent": False, "filtered": True}
+        return {"ok": True, "telegram_sent": False, "filtered": True, "evidence_url": evidence_url}
     cam_id = camera_for_zone(req.zone, req.x, req.z)
     alert = AlertItem(
         id=req.id,
@@ -484,7 +534,7 @@ async def cv_trigger_alert(req: CvTriggerAlertRequest) -> Dict[str, Any]:
         force=False,
         source_label="CV Камера (Xiaomi Mi 12T • YOLO11m)",
     )
-    return {"ok": True, "telegram_sent": sent}
+    return {"ok": True, "telegram_sent": sent, "evidence_url": evidence_url}
 
 
 @app.get("/api/cv/status")
@@ -686,6 +736,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 
 app.mount("/demo", StaticFiles(directory=str(DEMO_MEDIA_DIR)), name="demo")
+app.mount("/evidence", StaticFiles(directory=str(EVIDENCE_DIR)), name="evidence")
 
 if FRONTEND_DIST_DIR.exists():
     assets_dir = FRONTEND_DIST_DIR / "assets"

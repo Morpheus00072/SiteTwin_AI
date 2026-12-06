@@ -40,6 +40,16 @@ import {
 import { WorkerRig } from './workerMesh';
 
 export type RoofMode = 'auto' | 'open' | 'closed';
+export type DetectionMode = 'off' | 'cctv' | 'all';
+
+interface DetectionItem {
+  corners: THREE.Vector3[];
+  label: string;
+  color: string;
+  kind: 'person' | 'object';
+  dashed?: boolean;
+  minLabelW?: number;
+}
 export type InteractiveObjectId = 'kpp_barrier' | 'warehouse_door';
 
 interface BeaconEntry {
@@ -185,6 +195,12 @@ export class SiteScene {
   private quadNextIdx = 0;
   private quadLastRender = 0;
 
+  // AI detection boxes overlay (YOLO-style rectangles around people & objects)
+  private overlayCanvas!: HTMLCanvasElement;
+  private overlayCtx: CanvasRenderingContext2D | null = null;
+  private overlayDpr = 1;
+  private detectMode: DetectionMode = 'cctv';
+
   private resizeObserver: ResizeObserver;
 
   constructor(container: HTMLElement, callbacks: SiteSceneCallbacks) {
@@ -219,6 +235,14 @@ export class SiteScene {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
+
+    // Transparent 2D overlay for AI detection rectangles (drawn above WebGL, below HTML labels)
+    this.overlayCanvas = document.createElement('canvas');
+    this.overlayCanvas.style.cssText =
+      'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;';
+    container.appendChild(this.overlayCanvas);
+    this.overlayCtx = this.overlayCanvas.getContext('2d');
+    this.resizeOverlay();
 
     // PBR IBL via PMREMGenerator + RoomEnvironment
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -598,6 +622,7 @@ export class SiteScene {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.labelRenderer.setSize(w, h);
+    this.resizeOverlay();
   }
 
   // --- Public Controls ---
@@ -962,6 +987,7 @@ export class SiteScene {
     const srcH = Math.floor(th * pr);
     const srcY = this.renderer.domElement.height - srcH;
     ctx.drawImage(this.renderer.domElement, 0, srcY, srcW, srcH, 0, 0, dest.width, dest.height);
+    if (this.detectMode !== 'off') this.drawDetections(ctx, cam, dest.width, dest.height, camId, false);
 
     // Restore main viewport roof visibility
     this.applyRoofVisibility(this.cameraMode);
@@ -1134,12 +1160,12 @@ export class SiteScene {
           const prevFog = this.fog.density;
           if (req.camId === 'cam2') this.fog.density = 0.002;
           this.renderer.render(this.scene, cam);
-          req.resolve(this.renderer.domElement.toDataURL('image/jpeg', 0.76));
+          req.resolve(this.composeCapture(cam, req.camId));
           this.fog.density = prevFog;
           this.applyRoofVisibility(this.cameraMode);
         } else {
           this.renderer.render(this.scene, this.camera);
-          req.resolve(this.renderer.domElement.toDataURL('image/jpeg', 0.76));
+          req.resolve(this.composeCapture(this.camera, this.cameraMode));
         }
       }
     }
@@ -1172,8 +1198,293 @@ export class SiteScene {
     }
 
     this.renderer.render(this.scene, this.camera);
+    this.drawMainOverlay();
     this.labelRenderer.render(this.scene, this.camera);
   };
+
+  // ===================== AI detection rectangles (CCTV / YOLO style) =====================
+
+  public setDetectionMode(mode: DetectionMode): void {
+    this.detectMode = mode;
+  }
+
+  private resizeOverlay(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.overlayDpr = dpr;
+    this.overlayCanvas.width = Math.round(Math.max(1, this.container.clientWidth) * dpr);
+    this.overlayCanvas.height = Math.round(Math.max(1, this.container.clientHeight) * dpr);
+  }
+
+  private detConf(id: string): number {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 997;
+    return 0.86 + 0.1 * Math.abs(Math.sin(h * 1.7 + this.elapsed * 0.6));
+  }
+
+  private static boxCorners(
+    cx: number,
+    y0: number,
+    y1: number,
+    cz: number,
+    hx: number,
+    hz: number
+  ): THREE.Vector3[] {
+    const out: THREE.Vector3[] = [];
+    for (const sx of [-1, 1]) {
+      for (const sy of [y0, y1]) {
+        for (const sz of [-1, 1]) out.push(new THREE.Vector3(cx + sx * hx, sy, cz + sz * hz));
+      }
+    }
+    return out;
+  }
+
+  /** Everything an AI guard would outline: people, truck, pallets, rebar and scanned objects. */
+  private collectDetections(viewMode: CameraMode): DetectionItem[] {
+    const snap = this.currentSnapshot;
+    const items: DetectionItem[] = [];
+    if (!snap) return items;
+
+    const inWh = (x: number, z: number) => x >= -16.5 && x <= -6.4 && z >= -10.9 && z <= -4.1;
+    const inByt = (x: number, z: number) => x >= -15.2 && x <= -7.8 && z >= 5.8 && z <= 9.4;
+    // simple occlusion rule: interiors are visible only from the camera that is inside / has a window
+    const visible = (x: number, z: number): boolean => {
+      if (viewMode === 'free') return true;
+      const w = inWh(x, z);
+      if (viewMode === 'cam2') return w;
+      if (w) return false;
+      if (inByt(x, z)) return viewMode === 'cam4';
+      return true;
+    };
+
+    for (const [id, rig] of this.workers) {
+      if (!rig.root.visible) continue;
+      const p = rig.getPosition();
+      if (!visible(p.x, p.z)) continue;
+      const st = rig.getState();
+      const bad = !st.helmet || st.action === 'STEAL_PALLET';
+      const pct = Math.round(this.detConf(id) * 100);
+      const flag =
+        st.action === 'STEAL_PALLET'
+          ? ' • ХИЩЕНИЕ'
+          : !st.helmet
+          ? ' • БЕЗ КАСКИ'
+          : st.carrying_pallet
+          ? ' • несет паллету'
+          : st.action === 'USE_PHONE'
+          ? ' • телефон'
+          : ' • каска OK';
+      items.push({
+        corners: SiteScene.boxCorners(p.x, 0, 2.05, p.z, 0.42, 0.34),
+        label: `${st.name} person ${pct}%${flag}`,
+        color: bad ? '#ef4444' : '#22c55e',
+        kind: 'person',
+      });
+    }
+
+    const tr = this.kamazRig.root;
+    if (tr.position.x < 24 && visible(tr.position.x, tr.position.z)) {
+      tr.updateMatrixWorld();
+      const corners: THREE.Vector3[] = [];
+      for (const sx of [-1.25, 1.25]) {
+        for (const sy of [0.2, 3.1]) {
+          for (const sz of [-3.2, 3.3]) corners.push(new THREE.Vector3(sx, sy, sz).applyMatrix4(tr.matrixWorld));
+        }
+      }
+      const blocked = snap.truck.state === 'blocked_gate';
+      items.push({
+        corners,
+        label: `truck КамАЗ ${Math.round(this.detConf('truck') * 100)}%${blocked ? ' • затор' : ''}`,
+        color: blocked ? '#f97316' : '#f59e0b',
+        kind: 'object',
+      });
+    }
+
+    const m = new THREE.Matrix4();
+    const pv = new THREE.Vector3();
+    const ps = new THREE.Vector3();
+    const pq = new THREE.Quaternion();
+    const gp = this.wh1Rig.group.position;
+    for (let i = 0; i < this.wh1Rig.blockInst.count; i++) {
+      this.wh1Rig.blockInst.getMatrixAt(i, m);
+      m.decompose(pv, pq, ps);
+      if (ps.x < 0.2) continue;
+      const wx = gp.x + pv.x;
+      const wz = gp.z + pv.z;
+      if (!visible(wx, wz)) continue;
+      items.push({
+        corners: SiteScene.boxCorners(wx, pv.y - 0.37, pv.y + 0.37, wz, 0.56, 0.46),
+        label: `pallet ${Math.round(this.detConf('p' + i) * 100)}%`,
+        color: '#10b981',
+        kind: 'object',
+        minLabelW: 58,
+      });
+    }
+
+    const rebarN = snap.inventory.rebar_bundles.actual;
+    if (rebarN > 0 && visible(1.5, -11.2)) {
+      items.push({
+        corners: SiteScene.boxCorners(1.5, 0.45, 1.55, -11.2, 3.15, 1.05),
+        label: `rebar ×${rebarN} ${Math.round(this.detConf('rebar') * 100)}%`,
+        color: '#38bdf8',
+        kind: 'object',
+      });
+    }
+
+    for (const o of snap.custom_objects ?? []) {
+      if (!visible(o.world_x, o.world_z)) continue;
+      const col = SCAN_ROLE_META[o.role as ScanRoleType]?.color ?? '#f59e0b';
+      if (o.role === 'tools') {
+        items.push({
+          corners: SiteScene.boxCorners(o.world_x, 0.05, 0.8, o.world_z, 0.55, 0.4),
+          label: `${o.label} ${Math.round(this.detConf(o.id) * 100)}%`,
+          color: col,
+          kind: 'object',
+        });
+      } else {
+        items.push({
+          corners: SiteScene.boxCorners(o.world_x, 0, 0.06, o.world_z, 1.3, 1.3),
+          label: `зона: ${o.label}`,
+          color: col,
+          kind: 'object',
+          dashed: true,
+        });
+      }
+    }
+    return items;
+  }
+
+  private projectCorners(
+    corners: THREE.Vector3[],
+    cam: THREE.PerspectiveCamera,
+    W: number,
+    H: number
+  ): { x: number; y: number; w: number; h: number } | null {
+    const cs = new THREE.Vector3();
+    const nd = new THREE.Vector3();
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const c of corners) {
+      cs.copy(c).applyMatrix4(cam.matrixWorldInverse);
+      if (cs.z > -0.15) return null; // behind the camera
+      nd.copy(c).project(cam);
+      const sx = (nd.x * 0.5 + 0.5) * W;
+      const sy = (-nd.y * 0.5 + 0.5) * H;
+      if (sx < minX) minX = sx;
+      if (sx > maxX) maxX = sx;
+      if (sy < minY) minY = sy;
+      if (sy > maxY) maxY = sy;
+    }
+    if (maxX < 0 || minX > W || maxY < 0 || minY > H) return null;
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
+
+  private drawDetections(
+    ctx: CanvasRenderingContext2D,
+    cam: THREE.PerspectiveCamera,
+    W: number,
+    H: number,
+    viewMode: CameraMode,
+    hud: boolean
+  ): void {
+    const items = this.collectDetections(viewMode);
+    const k = Math.max(0.62, Math.min(2.2, W / 900));
+    let persons = 0;
+    let objects = 0;
+
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.textBaseline = 'top';
+    for (const it of items) {
+      const r = this.projectCorners(it.corners, cam, W, H);
+      if (!r || r.w < 4 || r.h < 4) continue;
+      if (it.kind === 'person') persons++;
+      else objects++;
+
+      ctx.strokeStyle = it.color;
+      ctx.fillStyle = `${it.color}1a`;
+      ctx.lineWidth = (it.kind === 'person' ? 2.2 : 1.5) * k;
+      ctx.setLineDash(it.dashed ? [6 * k, 4 * k] : []);
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.setLineDash([]);
+
+      // bold corner brackets (CCTV look)
+      const t = Math.min(13 * k, r.w * 0.3, r.h * 0.3);
+      ctx.lineWidth = 3 * k;
+      ctx.beginPath();
+      ctx.moveTo(r.x, r.y + t); ctx.lineTo(r.x, r.y); ctx.lineTo(r.x + t, r.y);
+      ctx.moveTo(r.x + r.w - t, r.y); ctx.lineTo(r.x + r.w, r.y); ctx.lineTo(r.x + r.w, r.y + t);
+      ctx.moveTo(r.x + r.w, r.y + r.h - t); ctx.lineTo(r.x + r.w, r.y + r.h); ctx.lineTo(r.x + r.w - t, r.y + r.h);
+      ctx.moveTo(r.x + t, r.y + r.h); ctx.lineTo(r.x, r.y + r.h); ctx.lineTo(r.x, r.y + r.h - t);
+      ctx.stroke();
+
+      if (r.w >= (it.minLabelW ?? 26) * k) {
+        const fh = Math.round(10.5 * k);
+        ctx.font = `bold ${fh}px ui-monospace, Consolas, monospace`;
+        const tw = ctx.measureText(it.label).width + 8 * k;
+        const th = fh + 5 * k;
+        let lx = Math.max(0, Math.min(r.x, W - tw));
+        let ly = r.y - th;
+        if (ly < 0) ly = r.y + 2 * k;
+        ctx.fillStyle = it.color;
+        ctx.fillRect(lx, ly, tw, th);
+        ctx.fillStyle = '#04110a';
+        ctx.fillText(it.label, lx + 4 * k, ly + 2.5 * k);
+        lx = 0;
+      }
+    }
+
+    if (hud) {
+      const fh = Math.round(11 * k);
+      ctx.font = `bold ${fh}px ui-monospace, Consolas, monospace`;
+      const txt = `ИИ-детекция: людей ${persons} • объектов ${objects}`;
+      const tw = ctx.measureText(txt).width + 12;
+      const hy = H - 68;
+      ctx.fillStyle = 'rgba(2,6,23,0.78)';
+      ctx.fillRect(12, hy, tw, fh + 8);
+      ctx.fillStyle = '#34d399';
+      ctx.fillText(txt, 18, hy + 4);
+    }
+    ctx.restore();
+  }
+
+  private drawMainOverlay(): void {
+    const ctx = this.overlayCtx;
+    if (!ctx) return;
+    const W = Math.max(1, this.container.clientWidth);
+    const H = Math.max(1, this.container.clientHeight);
+    ctx.setTransform(this.overlayDpr, 0, 0, this.overlayDpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const on =
+      this.detectMode === 'all' || (this.detectMode === 'cctv' && this.cameraMode !== 'free');
+    if (!on) return;
+    this.drawDetections(ctx, this.camera, W, H, this.cameraMode, true);
+  }
+
+  /** JPEG for Telegram: the rendered camera frame with the same AI rectangles + a camera stamp. */
+  private composeCapture(cam: THREE.PerspectiveCamera, viewMode: CameraMode): string {
+    const src = this.renderer.domElement;
+    if (this.detectMode === 'off') return src.toDataURL('image/jpeg', 0.76);
+    const c = document.createElement('canvas');
+    c.width = src.width;
+    c.height = src.height;
+    const ctx = c.getContext('2d');
+    if (!ctx) return src.toDataURL('image/jpeg', 0.76);
+    ctx.drawImage(src, 0, 0);
+    this.drawDetections(ctx, cam, c.width, c.height, viewMode, false);
+    const k = Math.max(0.62, Math.min(2.2, c.width / 900));
+    const stamp = `SiteTwin AI • ${viewMode === 'free' ? '3D' : viewMode.toUpperCase().replace('CAM', 'CAM-0')} • AI DETECTION`;
+    ctx.font = `bold ${Math.round(12 * k)}px ui-monospace, Consolas, monospace`;
+    ctx.textBaseline = 'top';
+    const tw = ctx.measureText(stamp).width + 14 * k;
+    ctx.fillStyle = 'rgba(2,6,23,0.8)';
+    ctx.fillRect(10 * k, c.height - 26 * k, tw, 20 * k);
+    ctx.fillStyle = '#34d399';
+    ctx.fillText(stamp, 17 * k, c.height - 22 * k);
+    return c.toDataURL('image/jpeg', 0.8);
+  }
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
@@ -1190,6 +1501,7 @@ export class SiteScene {
     this.pmrem.dispose();
     this.renderer.dispose();
     dom.remove();
+    this.overlayCanvas.remove();
     this.labelRenderer.domElement.remove();
   }
 }

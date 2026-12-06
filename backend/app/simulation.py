@@ -604,9 +604,16 @@ class SiteSimulation:
         if kpp_locked is not None:
             self.doors.kpp_locked = kpp_locked
             self.truck.barrier_open = not kpp_locked
+            if not kpp_locked and self.truck.state == "blocked_gate":
+                self.domino_active = False
+                self.truck.state = "entering"
+                for a in self.alerts:
+                    if not a.resolved and a.category == "gate":
+                        a.resolved = True
+                        a.resolved_by = f"КПП открыт ({actor})"
             self._add_log(
                 "КПП", actor, 5,
-                "🔒 Шлагбаум КПП заблокирован" if kpp_locked else "🔓 Шлагбаум КПП открыт",
+                "🔒 Шлагбаум КПП заблокирован" if kpp_locked else "🔓 Шлагбаум КПП открыт — КамАЗ заезжает",
             )
         if warehouse_locked is not None:
             self.doors.warehouse_locked = warehouse_locked
@@ -700,29 +707,47 @@ class SiteSimulation:
             return True, "ok"
 
     def _check_manual_theft_perimeter(self, wr: _WorkerRuntime) -> None:
-        """If a manually controlled worker carries a pallet past the KPP line -> THEFT ALARM!"""
+        """
+        Smart cargo movement monitor ('по работе' vs 'НЕ по работе'):
+          - Carrying pallet toward KPP / outside (x >= 9.6) or into blind smoke_zone -> theft alert + photo to boss!
+          - Carrying pallet to site_work (masonry) -> allowed work delivery (no spam).
+        """
         ws = wr.state
         if not ws.carrying_pallet:
             return
         now = time.monotonic()
-        if ws.x >= 12.4 and (now - self._last_theft_alert_ts) > 5.0:
+        leaving_kpp = ws.x >= 9.6 and ws.action != "UNLOAD_TRUCK"
+        hiding_behind_bytovka = ws.z >= 10.2 and ws.x <= -4.5
+        if (leaving_kpp or hiding_behind_bytovka) and (now - self._last_theft_alert_ts) > 5.0:
             self._last_theft_alert_ts = now
             self.theft_risk_kgs += 8000
             ws.action = "STEAL_PALLET"
-            ws.thought = "Несу паллету за КПП! 🚨"
+            if hiding_behind_bytovka:
+                ws.thought = "Прячу паллету за бытовкой… 🚨"
+                zone, title, cam_lbl = "smoke_zone", "Вынос НЕ по работе (слепая зона)!", "CAM-04"
+                summary = f"{ws.name} унёс паллету со склада в слепую зону за бытовку (риск 8 000 сом)."
+            elif ws.x >= 12.4:
+                ws.thought = "Несу паллету за КПП! 🚨"
+                zone, title, cam_lbl = "gate_outside", "ТРЕВОГА: вынос паллеты за КПП!", "CAM-01 КПП"
+                summary = f"{ws.name} выносит паллету газоблока за периметр КПП (убыток 8 000 сом)."
+            else:
+                ws.thought = "Несу паллету в сторону КПП… 🚨"
+                zone, title, cam_lbl = "gate_kpp", "Вынос НЕ по работе (к КПП)!", "CAM-01 КПП"
+                summary = f"{ws.name} уносит паллету со Склада №1 в сторону выезда (не на кладку!)."
+
             self._emit_alert(
                 severity="critical",
                 category="theft",
-                zone="gate_outside",
+                zone=zone,
                 x=ws.x,
                 z=ws.z,
-                title="ТРЕВОГА: вынос паллеты за КПП!",
-                ai_summary=f"{ws.name} выносит паллету газоблока через КПП (убыток 8 000 сом).",
+                title=title,
+                ai_summary=summary,
                 worker_id=ws.id,
                 allow_duplicate=False,
             )
-            self._add_log("CAM-01 КПП", "Периметр CV", 14, f"🚨 {ws.name} выносит паллету за КПП!")
-            if self.sitetwin_enabled and ws.id != "azamat":
+            self._add_log(cam_lbl, "Учет выноса CV", 14, f"🚨 {summary}")
+            if self.sitetwin_enabled and ws.id != "azamat" and self.alerts:
                 self.dispatch_foreman_to_alert(self.alerts[0].id, actor="SiteTwin AI")
 
     def manual_worker_action(self, wid: str, action: str, zone: Optional[str] = None) -> Dict[str, Any]:
@@ -790,6 +815,7 @@ class SiteSimulation:
                 shortage = max(0, self.pallets_invoice - self.pallets_actual)
                 self.theft_risk_kgs = max(0.0, shortage * 8000.0)
                 ws.carrying_pallet = True
+                ws.action = "WORK_SITE"
                 ws.thought = "Взял паллету со Склада №1 📦"
                 self._add_log(ws.name, "CAM-02 Склад", 12, f"📦 Взял паллету (остаток: {self.pallets_actual}/{self.pallets_invoice})")
                 if self.is_night:
@@ -827,8 +853,13 @@ class SiteSimulation:
                 return {"ok": True, "message": "Паллета оставлена за КПП!"}
             self.saved_today_kgs += 1500
             ws.action = "WORK_SITE"
-            ws.thought = "Отпустил паллету в зоне работ"
-            self._add_log(ws.name, "Ручное действие", 1, "⬇ Выгрузил паллету на участке")
+            is_work_zone = ws.x >= 1.2 and ws.z >= 1.2
+            if is_work_zone:
+                ws.thought = "Доставил паллету на кладку ✅"
+                self._add_log(ws.name, "Учет выноса CV", 8, "✅ По работе: паллета доставлена в зону кладки (без тревоги)")
+                return {"ok": True, "message": "✅ По работе: паллета доставлена на кладку"}
+            ws.thought = "Отпустил паллету на площадке"
+            self._add_log(ws.name, "Ручное действие", 1, "⬇ Выгрузил паллету на площадке")
             return {"ok": True, "message": "Паллета опущена на стройплощадке"}
 
         if action == "toggle_phone":
@@ -1025,7 +1056,13 @@ class SiteSimulation:
                 zone = "crane_base" if dec.id == "erlan" else ("warehouse_1" if dec.id == "timur" else "site_work")
                 self._route_worker_to_zone(dec.id, zone)
             elif dec.action == "UNLOAD_TRUCK":
-                zone = "gate_kpp" if dec.id == "azamat" else ("unload_pad" if self.truck.state == "unloading" else "gate_kpp")
+                if dec.id == "erlan":
+                    # Crane operator MUST go to crane_base so crane starts & KPP opens automatically!
+                    zone = "crane_base"
+                elif dec.id == "azamat":
+                    zone = "gate_kpp"
+                else:
+                    zone = "unload_pad" if self.truck.state == "unloading" else "gate_kpp"
                 self._route_worker_to_zone(dec.id, zone)
             elif dec.action == "SMOKE_BREAK":
                 self._route_worker_to_zone(dec.id, "smoke_zone")

@@ -11,14 +11,18 @@ const sharedBlockTex = (() => {
   };
 })();
 
+const MAX_WALK_SPEED = 4.6;
+
 export class WorkerRig {
   public readonly id: string;
   public readonly root: THREE.Group;
   public readonly hitMesh: THREE.Mesh;
 
   private readonly bodyGroup: THREE.Group;
-  private readonly leftLeg: THREE.Mesh;
-  private readonly rightLeg: THREE.Mesh;
+  private readonly leftLeg: THREE.Group;
+  private readonly rightLeg: THREE.Group;
+  private readonly leftKnee: THREE.Group;
+  private readonly rightKnee: THREE.Group;
   private readonly leftArm: THREE.Mesh;
   private readonly rightArm: THREE.Mesh;
   private readonly helmetGroup: THREE.Group;
@@ -35,6 +39,11 @@ export class WorkerRig {
   private targetZ = 0;
   private targetRotY = 0;
   private animPhase = 0;
+  private velX = 0;
+  private velZ = 0;
+  private walkBlend = 0;
+  private idleArmL = 0;
+  private idleArmR = 0;
   private currentState: WorkerState;
 
   constructor(initial: WorkerState, onSelect: (id: string) => void) {
@@ -71,6 +80,8 @@ export class WorkerRig {
     this.root.add(shadowDisc);
 
     this.bodyGroup = new THREE.Group();
+    this.bodyGroup.rotation.order = 'YXZ'; // yaw first, lean/sway relative to facing
+    this.bodyGroup.rotation.y = initial.rot_y;
     this.root.add(this.bodyGroup);
 
     const isForeman = initial.id === 'azamat';
@@ -96,21 +107,33 @@ export class WorkerRig {
     const skinMat = new THREE.MeshStandardMaterial({ color: '#d8a47f', roughness: 0.72 });
     const hairMat = new THREE.MeshStandardMaterial({ color: '#1c1917', roughness: 0.88 });
 
-    // Legs (pivoted at hips y=0.78)
-    const legGeo = new THREE.BoxGeometry(0.17, 0.72, 0.19);
-    legGeo.translate(0, -0.36, 0);
-    this.leftLeg = new THREE.Mesh(legGeo, pantsMat);
-    this.leftLeg.position.set(-0.11, 0.76, 0);
-    this.leftLeg.castShadow = true;
-    const bootL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.26), bootMat);
-    bootL.position.set(0, -0.7, 0.03);
-    this.leftLeg.add(bootL);
-
-    this.rightLeg = new THREE.Mesh(legGeo, pantsMat);
-    this.rightLeg.position.set(0.11, 0.76, 0);
-    this.rightLeg.castShadow = true;
-    const bootR = bootL.clone();
-    this.rightLeg.add(bootR);
+    // Two-segment legs (thigh + shin with a real knee joint)
+    const makeLeg = (x: number): { hip: THREE.Group; knee: THREE.Group } => {
+      const hip = new THREE.Group();
+      hip.position.set(x, 0.8, 0);
+      const thighGeo = new THREE.BoxGeometry(0.18, 0.4, 0.2);
+      thighGeo.translate(0, -0.2, 0);
+      const thigh = new THREE.Mesh(thighGeo, pantsMat);
+      thigh.castShadow = true;
+      hip.add(thigh);
+      const knee = new THREE.Group();
+      knee.position.set(0, -0.4, 0);
+      const shinGeo = new THREE.BoxGeometry(0.16, 0.38, 0.18);
+      shinGeo.translate(0, -0.19, 0);
+      const shin = new THREE.Mesh(shinGeo, pantsMat);
+      shin.castShadow = true;
+      const boot = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.27), bootMat);
+      boot.position.set(0, -0.36, 0.04);
+      knee.add(shin, boot);
+      hip.add(knee);
+      return { hip, knee };
+    };
+    const legL = makeLeg(-0.11);
+    const legR = makeLeg(0.11);
+    this.leftLeg = legL.hip;
+    this.leftKnee = legL.knee;
+    this.rightLeg = legR.hip;
+    this.rightKnee = legR.knee;
     this.bodyGroup.add(this.leftLeg, this.rightLeg);
 
     // Torso (safety vest + dual reflective horizontal stripes)
@@ -280,66 +303,103 @@ export class WorkerRig {
   }
 
   public update(dt: number, elapsed: number, isSelected: boolean): void {
-    // Smooth positional interpolation for silky 60 FPS from 5 Hz WebSocket
-    const k = Math.min(1, dt * 7.5);
-    const dx = this.targetX - this.root.position.x;
-    const dz = this.targetZ - this.root.position.z;
-    const moveDist = Math.hypot(dx, dz);
+    const st = this.currentState;
+    const pos = this.root.position;
+    const dx = this.targetX - pos.x;
+    const dz = this.targetZ - pos.z;
+    const dist = Math.hypot(dx, dz);
 
-    this.root.position.x += dx * k;
-    this.root.position.z += dz * k;
+    // 1) Constant-speed pursuit of the server position with a smoothed velocity:
+    //    no stop-and-go from network updates and no jitter on tiny corrections.
+    if (dist > 6) {
+      pos.x = this.targetX;
+      pos.z = this.targetZ;
+      this.velX = 0;
+      this.velZ = 0;
+    } else {
+      let desVX = 0;
+      let desVZ = 0;
+      if (dist > 0.04) {
+        const desSpeed = Math.min(MAX_WALK_SPEED, dist * 4.2);
+        desVX = (dx / dist) * desSpeed;
+        desVZ = (dz / dist) * desSpeed;
+      }
+      const a = Math.min(1, dt * 9);
+      this.velX += (desVX - this.velX) * a;
+      this.velZ += (desVZ - this.velZ) * a;
+      pos.x += this.velX * dt;
+      pos.z += this.velZ * dt;
+    }
+    const speed = Math.hypot(this.velX, this.velZ);
 
-    // Shortest-angle yaw lerp
-    const desiredRot = moveDist > 0.08 ? Math.atan2(dx, dz) : this.targetRotY;
-    let diff = desiredRot - this.bodyGroup.rotation.y;
+    // 2) Yaw follows the real movement direction and never snaps at rest
+    let desiredYaw = this.bodyGroup.rotation.y;
+    let yawRate = 2.2;
+    if (speed > 0.35) {
+      desiredYaw = Math.atan2(this.velX, this.velZ);
+      yawRate = 10;
+    } else if (!st.moving) {
+      desiredYaw = this.targetRotY;
+    }
+    let diff = desiredYaw - this.bodyGroup.rotation.y;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    this.bodyGroup.rotation.y += diff * Math.min(1, dt * 9);
+    this.bodyGroup.rotation.y += diff * Math.min(1, dt * yawRate);
 
-    const walking = this.currentState.moving || moveDist > 0.14;
-    if (walking) {
-      this.animPhase += dt * 9.5;
-      const swing = Math.sin(this.animPhase) * 0.62;
-      this.leftLeg.rotation.x = swing;
-      this.rightLeg.rotation.x = -swing;
-      if (this.currentState.carrying_pallet) {
-        this.leftArm.rotation.x = -1.05;
-        this.rightArm.rotation.x = -1.05;
-      } else {
-        this.leftArm.rotation.x = -swing * 0.85;
-        this.rightArm.rotation.x = swing * 0.85;
-      }
-      this.bodyGroup.position.y = Math.abs(Math.sin(this.animPhase)) * 0.045;
-    } else {
-      this.leftLeg.rotation.x *= 0.85;
-      this.rightLeg.rotation.x *= 0.85;
-      this.bodyGroup.position.y = Math.sin(elapsed * 2.2 + this.targetX) * 0.015;
+    // 3) Gait: step phase is proportional to ground speed, so feet do not skate
+    this.walkBlend += ((speed > 0.3 ? 1 : 0) - this.walkBlend) * Math.min(1, dt * 9);
+    const wb = this.walkBlend;
+    if (speed > 0.12) this.animPhase = (this.animPhase + dt * 4.2 * speed) % (Math.PI * 2);
+    const ph = this.animPhase;
+    const sp = Math.min(1.25, speed / 2.6);
+    const hipAmp = 0.62 * Math.min(1, 0.45 + sp * 0.55);
+    const hipL = Math.sin(ph) * hipAmp * wb;
+    const hipR = -hipL;
+    this.leftLeg.rotation.x = hipL;
+    this.rightLeg.rotation.x = hipR;
+    // knee flexes while the leg swings forward
+    this.leftKnee.rotation.x = (Math.max(0, -Math.cos(ph)) * 0.95 + 0.05) * wb;
+    this.rightKnee.rotation.x = (Math.max(0, Math.cos(ph)) * 0.95 + 0.05) * wb;
 
-      if (this.currentState.carrying_pallet) {
-        this.leftArm.rotation.x = -1.05;
-        this.rightArm.rotation.x = -1.05;
-      } else if (this.currentState.action === 'USE_PHONE') {
-        this.rightArm.rotation.x = -0.95;
-        this.leftArm.rotation.x = -0.35;
-      } else if (this.currentState.action === 'WORK_SITE') {
-        this.rightArm.rotation.x = -0.55 + Math.sin(elapsed * 5.2) * 0.35;
-        this.leftArm.rotation.x = -0.35 + Math.cos(elapsed * 5.2) * 0.2;
-      } else {
-        this.leftArm.rotation.x *= 0.85;
-        this.rightArm.rotation.x *= 0.85;
-      }
+    // torso: slight forward lean, hip sway and vertical bounce at mid-stance
+    this.bodyGroup.rotation.x = 0.07 * wb * sp;
+    this.bodyGroup.rotation.z = Math.sin(ph) * 0.035 * wb;
+    this.bodyGroup.position.y =
+      Math.abs(Math.cos(ph)) * 0.04 * wb + Math.sin(elapsed * 2.2 + this.targetX) * 0.012 * (1 - wb);
+
+    // 4) Arms: smoothly blend between action pose and opposite-to-leg swing
+    let idleL = 0;
+    let idleR = 0;
+    if (st.carrying_pallet) {
+      idleL = -1.05;
+      idleR = -1.05;
+    } else if (st.action === 'USE_PHONE') {
+      idleR = -0.95;
+      idleL = -0.35;
+    } else if (st.action === 'WORK_SITE' && wb < 0.2) {
+      idleR = -0.55 + Math.sin(elapsed * 5.2) * 0.35;
+      idleL = -0.35 + Math.cos(elapsed * 5.2) * 0.2;
     }
+    const ak = Math.min(1, dt * 12);
+    this.idleArmL += (idleL - this.idleArmL) * ak;
+    this.idleArmR += (idleR - this.idleArmR) * ak;
+    const swingL = st.carrying_pallet ? -1.05 : -hipL * 0.85;
+    const swingR = st.carrying_pallet ? -1.05 : -hipR * 0.85;
+    this.leftArm.rotation.x = this.idleArmL * (1 - wb) + swingL * wb;
+    this.rightArm.rotation.x = this.idleArmR * (1 - wb) + swingR * wb;
 
     // Ring pulse when selected or violating safety
     const pulse =
-      isSelected || !this.currentState.helmet || this.currentState.action === 'STEAL_PALLET'
-        ? 1 + 0.16 * Math.sin(elapsed * 6.0)
-        : 1;
+      isSelected || !st.helmet || st.action === 'STEAL_PALLET' ? 1 + 0.16 * Math.sin(elapsed * 6.0) : 1;
     this.ringMesh.scale.setScalar(pulse);
   }
 
   public getPosition(): THREE.Vector3 {
     return this.root.position;
+  }
+
+  public getState(): WorkerState {
+    return this.currentState;
   }
 
   public dispose(): void {

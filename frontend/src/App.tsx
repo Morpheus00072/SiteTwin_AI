@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertOctagon, Camera, ChevronDown, Compass, Flame, LayoutGrid, ShieldOff } from 'lucide-react';
+import { AlertOctagon, Flame, Repeat, ShieldOff } from 'lucide-react';
 import { CctvOverlay } from './components/CctvOverlay';
 import { LeftPanel } from './components/LeftPanel';
 import { QuadViewOverlay } from './components/QuadViewOverlay';
@@ -8,8 +8,9 @@ import { ReportModal } from './components/ReportModal';
 import { RightPanel } from './components/RightPanel';
 import { RoomScannerModal } from './components/RoomScannerModal';
 import { TopBar } from './components/TopBar';
+import { ViewportToolbar } from './components/ViewportToolbar';
 import { WorkerModal } from './components/WorkerModal';
-import { InteractiveObjectId, RoofMode, SiteScene } from './three/SiteScene';
+import { DetectionMode, InteractiveObjectId, RoofMode, SiteScene } from './three/SiteScene';
 import {
   AlertItem,
   CameraId,
@@ -115,6 +116,20 @@ function alertMatchesRules(a: AlertItem, rules: TelegramRules): boolean {
   return a.severity === 'high' || a.severity === 'critical';
 }
 
+function speakGuardAlert(camId: string, title: string): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    const camNum = camId.replace('cam', '');
+    const utter = new SpeechSynthesisUtterance(`Внимание. Камера ${camNum}. ${title}`);
+    utter.lang = 'ru-RU';
+    utter.rate = 1.08;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore unsupported speech synth
+  }
+}
+
 export default function App() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<SiteScene | null>(null);
@@ -127,15 +142,19 @@ export default function App() {
   const [fps, setFps] = useState(60);
 
   const [cameraMode, setCameraMode] = useState<CameraMode>('free');
-  const [camMenuOpen, setCamMenuOpen] = useState(false);
-  const camMenuRef = useRef<HTMLDivElement | null>(null);
-  const [leftOpen, setLeftOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState(false); // Clean cinema start; opens auto in CV mode
   const [rightOpen, setRightOpen] = useState(true);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [quadView, setQuadView] = useState(false);
   const [autoDirector, setAutoDirector] = useState(true);
   const autoDirectorRef = useRef(true);
   autoDirectorRef.current = autoDirector;
+  const [patrol, setPatrol] = useState(false);
+  const patrolPauseUntilRef = useRef(0);
+  const [voiceOn, setVoiceOn] = useState(false);
+  const voiceOnRef = useRef(false);
+  voiceOnRef.current = voiceOn;
+  const [detectMode, setDetectMode] = useState<DetectionMode>('cctv');
 
   const [roofMode, setRoofMode] = useState<RoofMode>('auto');
   const [showHeatmap, setShowHeatmap] = useState(false);
@@ -175,18 +194,8 @@ export default function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
-  useEffect(() => {
-    if (!camMenuOpen) return;
-    const onDoc = (e: MouseEvent) => {
-      if (camMenuRef.current && !camMenuRef.current.contains(e.target as Node)) setCamMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [camMenuOpen]);
-
   const applyCameraMode = useCallback((mode: CameraMode) => {
     setQuadView(false);
-    setCamMenuOpen(false);
     setCameraMode(mode);
     sceneRef.current?.setCameraMode(mode);
   }, []);
@@ -291,7 +300,7 @@ export default function App() {
       if (keys.has('d') || keys.has('в') || keys.has('arrowright')) dx += 1;
       if (dx === 0 && dz === 0) return;
       const len = Math.hypot(dx, dz);
-      const step = 0.72; // crisp ~6 m/s walking speed at 120ms tick
+      const step = 0.3; // ~2.5 m/s at 120 ms tick, matches the AI walking speed
       const nx = w.x + (dx / len) * step;
       const nz = w.z + (dz / len) * step;
       try {
@@ -385,6 +394,9 @@ export default function App() {
             if (!a.resolved && !seenAlertIdsRef.current.has(a.id)) {
               seenAlertIdsRef.current.add(a.id);
               sound.playAlert(a.severity === 'critical');
+              if (voiceOnRef.current && (a.severity === 'high' || a.severity === 'critical')) {
+                speakGuardAlert(a.camera_id, a.title);
+              }
               showToast(`🚨 [${a.camera_id.toUpperCase()}] ${a.title}`);
 
               // Auto-Director: switch camera to the IP camera covering the incident!
@@ -394,6 +406,7 @@ export default function App() {
                 snap.mode === 'simulation' &&
                 (a.severity === 'high' || a.severity === 'critical')
               ) {
+                patrolPauseUntilRef.current = performance.now() + 16000;
                 applyCameraMode(a.camera_id);
               }
 
@@ -447,6 +460,26 @@ export default function App() {
   useEffect(() => { sceneRef.current?.setShowHeatmap(showHeatmap); }, [showHeatmap]);
   useEffect(() => { sceneRef.current?.setShowThoughts(showThoughts); }, [showThoughts]);
   useEffect(() => { sceneRef.current?.setRoofMode(roofMode); }, [roofMode]);
+  useEffect(() => { sceneRef.current?.setDetectionMode(detectMode); }, [detectMode]);
+
+  // AI-Guard Auto-Patrol: cycles CAM-01 -> CAM-02 -> CAM-03 -> CAM-04 every 8 seconds
+  useEffect(() => {
+    if (!patrol || liveSnap.mode !== 'simulation' || quadView) return;
+    const order = CCTV_CAMERAS.map((c) => c.id);
+    if (cameraMode === 'free') {
+      applyCameraMode(order[0]);
+    }
+    const id = window.setInterval(() => {
+      if (performance.now() < patrolPauseUntilRef.current) return;
+      setCameraMode((cur) => {
+        const idx = cur === 'free' ? -1 : order.indexOf(cur);
+        const next = order[(idx + 1) % order.length];
+        sceneRef.current?.setCameraMode(next);
+        return next;
+      });
+    }, 8000);
+    return () => clearInterval(id);
+  }, [patrol, liveSnap.mode, quadView, applyCameraMode]);
 
   useEffect(() => {
     if (replayIndex === null || !replayPlaying) return;
@@ -508,7 +541,13 @@ export default function App() {
       setSelectedWorkerId(null);
       setQuadView(false);
       await postJson('/api/control/mode', { mode });
-      if (mode === 'cv') applyCameraMode('free');
+      if (mode === 'cv') {
+        setPatrol(false);
+        setLeftOpen(true);
+        applyCameraMode('free');
+      } else {
+        setLeftOpen(false);
+      }
     },
     [applyCameraMode]
   );
@@ -774,7 +813,6 @@ export default function App() {
         setReportOpen(false);
         setScannerOpen(false);
         setQuadView(false);
-        setCamMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -838,17 +876,12 @@ export default function App() {
         {leftOpen && (
           <LeftPanel
             snapshot={displaySnap}
-            selectedWorkerId={selectedWorkerId}
             cvTimeline={cvTimeline}
             cvVideoUrl={cvVideoUrl}
-            onChangeMode={handleChangeMode}
             onOpenScanner={() => {
               sound.playClick();
               setScannerOpen(true);
             }}
-            onTriggerEvent={handleTriggerEvent}
-            onBossOrder={handleBossOrder}
-            onSelectWorker={handleSelectWorker}
             onTriggerLlmNow={() => postJson('/api/control/llm-now')}
             onCvFrameSync={handleCvFrameSync}
             onCvEventCrossed={handleCvEventCrossed}
@@ -863,88 +896,76 @@ export default function App() {
         <section className="flex-1 relative min-w-0 bg-[#0b1320] overflow-hidden">
           <div ref={viewportRef} className="absolute inset-0" />
 
-          {/* Clean Single Camera Dropdown (Free 3D + CAM-01..04) */}
-          <div ref={camMenuRef} className="absolute top-2.5 left-3 z-20 flex items-center gap-1.5">
-            <div className="relative">
-              <button
-                onClick={() => setCamMenuOpen((v) => !v)}
-                className="px-2.5 py-1.5 rounded-md text-[11px] font-semibold bg-slate-900/92 hover:bg-slate-800 border border-slate-700 text-slate-100 inline-flex items-center gap-1.5 shadow-lg"
-              >
-                {cameraMode === 'free' ? (
-                  <>
-                    <Compass className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>3D Свободная</span>
-                  </>
-                ) : (
-                  <>
-                    <Camera className="w-3.5 h-3.5 text-rose-400" />
-                    <span className="font-mono">
-                      {CCTV_CAMERAS.find((c) => c.id === cameraMode)?.code}
-                    </span>
-                    <span className="text-emerald-300 font-normal hidden sm:inline">
-                      {CCTV_CAMERAS.find((c) => c.id === cameraMode)?.shortLabel}
-                    </span>
-                  </>
-                )}
-                <ChevronDown className={`w-3 h-3 text-slate-400 transition-transform ${camMenuOpen ? 'rotate-180' : ''}`} />
-              </button>
+          {/* Clean Category Dropdown Toolbar (Cameras, Scenarios, Orders, People, AI-Guard) */}
+          {!quadView && (
+            <ViewportToolbar
+              snapshot={displaySnap}
+              cameraMode={cameraMode}
+              quadView={quadView}
+              selectedWorkerId={selectedWorkerId}
+              autoDirector={autoDirector}
+              patrol={patrol}
+              voiceOn={voiceOn}
+              detectMode={detectMode}
+              onSetCamera={(m) => {
+                if (m === 'free') setPatrol(false);
+                else patrolPauseUntilRef.current = performance.now() + 12000;
+                applyCameraMode(m);
+              }}
+              onOpenQuad={() => {
+                setPatrol(false);
+                setQuadView(true);
+              }}
+              onToggleAutoDirector={() => {
+                setAutoDirector((v) => {
+                  showToast(!v ? '✨ Авто-камера на ЧП: ВКЛ' : 'Авто-камера на ЧП: ВЫКЛ');
+                  return !v;
+                });
+              }}
+              onTogglePatrol={() => {
+                setPatrol((v) => {
+                  const next = !v;
+                  showToast(next ? '🔄 Авто-обход камер (каждые 8с): ВКЛ' : 'Авто-обход камер остановлен');
+                  return next;
+                });
+              }}
+              onToggleVoice={() => {
+                setVoiceOn((v) => {
+                  const next = !v;
+                  if (!next && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+                  showToast(next ? '🔊 Голос ИИ-охранника: ВКЛ' : 'Голос ИИ-охранника: ВЫКЛ');
+                  if (next) speakGuardAlert('cam1', 'ИИ-охранник на посту.');
+                  return next;
+                });
+              }}
+              onSetDetectMode={(m) => {
+                setDetectMode(m);
+                showToast(
+                  m === 'all'
+                    ? '🟩 Рамки детекции: везде (включая 3D)'
+                    : m === 'cctv'
+                    ? '🟩 Рамки детекции: в IP-камерах и 2×2'
+                    : 'Рамки детекции выключены'
+                );
+              }}
+              onChangeMode={handleChangeMode}
+              onTriggerEvent={handleTriggerEvent}
+              onBossOrder={handleBossOrder}
+              onSelectWorker={handleSelectWorker}
+            />
+          )}
 
-              {camMenuOpen && (
-                <div className="absolute left-0 mt-1.5 w-60 cmd-panel rounded-lg border-slate-600 shadow-2xl p-1 space-y-0.5 z-40">
-                  <button
-                    onClick={() => applyCameraMode('free')}
-                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-[11px] text-left ${
-                      cameraMode === 'free' && !quadView
-                        ? 'bg-emerald-500/20 text-emerald-200 font-semibold'
-                        : 'text-slate-200 hover:bg-slate-800'
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <Compass className="w-3.5 h-3.5 text-emerald-400" />
-                      3D Свободная камера
-                    </span>
-                    <span className="text-[9px] font-mono text-slate-500">Orbit</span>
-                  </button>
-                  <div className="border-t border-slate-800 my-0.5" />
-                  {CCTV_CAMERAS.map((cam) => {
-                    const hasAlert = displaySnap.alerts.some(
-                      (a) => !a.resolved && a.camera_id === cam.id && (a.severity === 'high' || a.severity === 'critical')
-                    );
-                    const active = cameraMode === cam.id && !quadView;
-                    return (
-                      <button
-                        key={cam.id}
-                        onClick={() => applyCameraMode(cam.id)}
-                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-[11px] text-left ${
-                          active
-                            ? 'bg-emerald-500/20 text-white font-semibold'
-                            : 'text-slate-200 hover:bg-slate-800'
-                        }`}
-                      >
-                        <span className="min-w-0 truncate">
-                          <span className="font-mono text-emerald-300 mr-1.5">{cam.code}</span>
-                          <span>{cam.label}</span>
-                        </span>
-                        {hasAlert && <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />}
-                      </button>
-                    );
-                  })}
-                  <div className="border-t border-slate-800 my-0.5" />
-                  <button
-                    onClick={() => {
-                      setCamMenuOpen(false);
-                      setQuadView(true);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] text-sky-200 hover:bg-slate-800"
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5 text-sky-400" />
-                    Все 4 камеры (сетка 2×2)
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
+          {/* Subtle active Patrol indicator */}
+          {patrol && !quadView && cameraMode !== 'free' && (
+            <button
+              onClick={() => setPatrol(false)}
+              className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-sky-950/90 border border-sky-400/70 text-sky-200 text-[10px] font-mono hover:bg-sky-900"
+              title="Нажмите, чтобы остановить авто-обход"
+            >
+              <Repeat className="w-3 h-3 animate-spin" />
+              ПАТРУЛЬ 8с • стоп
+            </button>
+          )}
           {/* Minimal Status Badges (only critical active states) */}
           {cameraMode === 'free' && !quadView && (
             <div className="absolute top-2.5 right-3 z-10 flex flex-col items-end gap-1.5 max-w-[280px] pointer-events-none">

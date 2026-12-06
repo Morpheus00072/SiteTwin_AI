@@ -42,7 +42,7 @@ export const CctvOverlay: React.FC<CctvOverlayProps> = ({
       </div>
 
       {/* Top HUD Bar */}
-      <div className="absolute top-12 left-5 flex items-center gap-2.5 font-mono text-[11px] bg-black/72 px-2.5 py-1 rounded border border-slate-700">
+      <div className="absolute top-14 left-5 flex items-center gap-2.5 font-mono text-[11px] bg-black/72 px-2.5 py-1 rounded border border-slate-700">
         <span className="inline-flex items-center gap-1.5 text-rose-400 font-bold">
           <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
           REC
@@ -58,7 +58,7 @@ export const CctvOverlay: React.FC<CctvOverlayProps> = ({
       </div>
 
       {/* Top-right quick controls */}
-      <div className="pointer-events-auto absolute top-12 right-5 flex items-center gap-1.5">
+      <div className="pointer-events-auto absolute top-14 right-5 flex items-center gap-1.5">
         <button
           onClick={onResetPtz}
           className="px-2 py-1 rounded bg-slate-900/90 hover:bg-slate-800 border border-slate-600 text-[10.5px] text-slate-200 inline-flex items-center gap-1"
